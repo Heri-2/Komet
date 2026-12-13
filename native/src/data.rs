@@ -42,6 +42,7 @@ pub struct Config {
     pub language: usize,
     pub shortcut: String,
     pub replace_start: bool,
+    pub portable_paths: Vec<PathBuf>,
 }
 impl Config {
     pub fn load(root: &Path) -> Self {
@@ -50,6 +51,7 @@ impl Config {
             language: 0,
             shortcut: "Win".into(),
             replace_start: false,
+            portable_paths: Vec::new(),
         };
         if let Ok(text) = fs::read_to_string(&path) {
             for line in text.trim_start_matches('\u{feff}').lines() {
@@ -68,6 +70,9 @@ impl Config {
                     "replacestart" => {
                         config.replace_start = value.trim().eq_ignore_ascii_case("true")
                     }
+                    "portablepaths" | "scanpaths" => {
+                        config.portable_paths.extend(parse_paths(value));
+                    }
                     _ => (),
                 }
             }
@@ -78,11 +83,22 @@ impl Config {
                 "language=en\r\nshortcut=Win\r\nreplaceStart=false\r\n",
             );
         }
+        if let Ok(extra) = std::env::var("KOMET_PORTABLE_PATHS") {
+            config.portable_paths.extend(parse_paths(&extra));
+        }
         config
     }
     pub fn text(&self, text: Text) -> &'static str {
         text[self.language]
     }
+}
+
+fn parse_paths(raw: &str) -> Vec<PathBuf> {
+    raw.split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -558,5 +574,25 @@ mod tests {
             "https://www.google.com/search?q=a%20%26%20b%C3%A9"
         );
         assert!(score("dien", "dien", false) > score("dien thoai", "dien", false));
+    }
+
+    #[test]
+    fn loads_portable_paths_from_config() -> std::io::Result<()> {
+        let root = std::env::temp_dir().join(format!("Komet-cfg-{}", std::process::id()));
+        fs::create_dir_all(&root)?;
+        let ini = root.join("launcher.ini");
+        fs::write(
+            &ini,
+            "language=vi\r\nportablePaths=D:\\Portable; E:\\Apps ; \r\n",
+        )?;
+        let cfg = Config::load(&root);
+        fs::remove_file(ini)?;
+        fs::remove_dir(root)?;
+        assert_eq!(cfg.language, 2);
+        assert_eq!(
+            cfg.portable_paths,
+            vec![PathBuf::from("D:\\Portable"), PathBuf::from("E:\\Apps")]
+        );
+        Ok(())
     }
 }
