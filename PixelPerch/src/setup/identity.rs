@@ -179,10 +179,39 @@ fn add(dir: &Path) -> Result<()> {
     done
 }
 
+/// Ensures an un-installed copy running from `dir` has `PixelPerch.Personal`
+/// (instead of `PixelPerch.SetupApp`) in its manifest so Windows grants it
+/// package identity on the next start.
+fn ensure_app_manifest(exe: &Path) -> std::result::Result<(), String> {
+    let bytes = std::fs::read(exe).map_err(|e| e.to_string())?;
+    let patched = belonging(&bytes, true)?;
+    if patched == bytes {
+        return Ok(());
+    }
+    let old = exe.with_extension("exe.old");
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(exe, &old).map_err(|e| e.to_string())?;
+    if let Err(e) = std::fs::write(exe, &patched) {
+        let _ = std::fs::rename(&old, exe);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
 /// Gives the exe in `dir` its identity; it counts from its next start on.
 /// `ask`: an administrator may be asked for.
 pub fn register(dir: &Path, ask: bool) -> Outcome {
-    if crate::store::STORE || registered().iter().any(|p| is_current(p, dir)) {
+    if crate::store::STORE {
+        return Outcome::Done;
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && exe.parent().is_some_and(|p| same_folder(&p.to_string_lossy(), &dir.to_string_lossy()))
+        && let Err(e) = ensure_app_manifest(&exe)
+    {
+        log::debug(&format!("identity: manifest patch failed: {e}"));
+        return Outcome::Failed(e);
+    }
+    if registered().iter().any(|p| is_current(p, dir)) {
         return Outcome::Done;
     }
     if !trusted() {

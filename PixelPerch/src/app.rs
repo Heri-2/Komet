@@ -2043,10 +2043,9 @@ impl App {
                 popup::osd::watch();
                 Some(LRESULT(0))
             }
-            // Komet's launcher opened: the dock comes out with it, as it
-            // does with Windows' own Start menu (#95).
+            // Komet's launcher opened: show or tuck the dock per Komet's showTaskbar setting (#95).
             m if m != 0 && m == self.komet_opened => {
-                taskbar::on_komet_opened();
+                taskbar::on_komet_opened(wparam.0 != 0);
                 Some(LRESULT(0))
             }
             _ => None,

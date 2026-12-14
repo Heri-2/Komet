@@ -202,6 +202,8 @@ thread_local! {
     /// Whether the island is paused, as `App` last said; the dock menu's
     /// "Pause notch" line reads it.
     static PAUSED: Cell<bool> = const { Cell::new(false) };
+    /// Whether Komet asked for the dock to come out when it opened.
+    static KOMET_WANTS_TASKBAR: Cell<bool> = const { Cell::new(false) };
     /// The shell hook's message id (0 until registered; readable while busy).
     static SHELL_MSG: Cell<u32> = const { Cell::new(0) };
     /// The notifications as last reported, for a dock started later.
@@ -429,10 +431,15 @@ pub fn on_foreground() {
     run(Deferred::Foreground);
 }
 
-/// Komet's launcher opened: the dock comes out with it, as with Windows' own
-/// Start menu (its window is in front, so the usual look finds it).
-pub fn on_komet_opened() {
+/// Komet's launcher opened: the dock comes out with it only if Komet's
+/// `showTaskbar` option is on.
+pub fn on_komet_opened(wants_taskbar: bool) {
+    KOMET_WANTS_TASKBAR.with(|k| k.set(wants_taskbar));
     run(Deferred::Foreground);
+}
+
+pub(super) fn komet_wants_taskbar() -> bool {
+    KOMET_WANTS_TASKBAR.with(|k| k.get())
 }
 
 /// Monitors were added, removed, moved or rescaled.

@@ -86,6 +86,7 @@ fn run() -> Result<()> {
     i18n::apply(&app::load_startup_config().0.general.language);
     // Installing, updating, removing.
     let exe = std::env::current_exe().unwrap_or_default();
+    let _ = std::fs::remove_file(exe.with_extension("exe.old"));
     if let Some(job) = setup::job(&exe, &args[1.min(args.len())..]) {
         std::process::exit(setup::run(job));
     }

@@ -305,10 +305,18 @@ impl State {
         self.dpi = x as f32 / 96.0;
         let w = (self.screen.right - self.screen.left) as f32 / self.dpi;
         self.width = (self.prefs.width as f32).min((w - 16.0).max(100.0));
+        let work_bottom = if self.config.show_taskbar
+            && monitor.rcWork.bottom >= self.screen.bottom - (40.0 * self.dpi).round() as i32
+        {
+            // PixelPerch tucks its dock so rcWork is full-screen; reserve space when we ask the dock out.
+            self.screen.bottom - (72.0 * self.dpi).ceil() as i32
+        } else {
+            monitor.rcWork.bottom
+        };
         (self.top, self.max_height) = crate::geometry::viewport(
             self.screen.top,
             self.screen.bottom,
-            monitor.rcWork.bottom,
+            work_bottom,
             self.dpi,
             self.prefs.input_size as f32,
         );
@@ -762,10 +770,8 @@ impl State {
         }
         self.visible = true;
         self.closing = false;
-        if self.config.show_taskbar {
-            // PixelPerch tucks its dock away. Ask it back before the menu appears.
-            platform::broadcast(platform::TASKBAR_MESSAGE, 0);
-        }
+        // Tell PixelPerch whether Komet wants the dock shown (1) or kept tucked (0).
+        platform::broadcast(platform::TASKBAR_MESSAGE, usize::from(self.config.show_taskbar));
         self.refresh_clock();
         self.scroll = 0.0;
         self.focus = None;
@@ -1200,7 +1206,9 @@ impl State {
                         "false"
                     },
                 );
-                self.invalidate();
+                platform::broadcast(platform::TASKBAR_MESSAGE, usize::from(self.config.show_taskbar));
+                self.position(self.hwnd);
+                self.relayout();
             }
             Action::Shortcut => {
                 self.capture_shortcut = !self.capture_shortcut;
