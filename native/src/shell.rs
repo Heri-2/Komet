@@ -16,6 +16,7 @@ use windows::{
         Foundation::{HWND, LPARAM, PROPERTYKEY, SIZE, WPARAM},
         Graphics::Gdi::*,
         Media::Audio::{Endpoints::IAudioEndpointVolume, *},
+        Storage::FileSystem::{GetDriveTypeW, GetLogicalDriveStringsW},
         System::Com::*,
         UI::{Shell::*, WindowsAndMessaging::*},
     },
@@ -148,7 +149,7 @@ fn catalog_worker(root: &Path, work: Receiver<CatalogWork>, emit: impl Fn(Event)
     while let Ok(job) = work.recv() {
         match job {
             CatalogWork::Refresh => {
-                if let Ok(apps) = scan() {
+                if let Ok(apps) = scan(root) {
                     let _ = data::save(&index, &apps);
                     emit(Event::Apps(prepare(apps)));
                 }
@@ -228,13 +229,18 @@ fn open(hwnd: HWND, target: &str) -> bool {
 }
 
 fn execute(hwnd: HWND, target: &str, verb: PCWSTR) -> bool {
+    let dir = Path::new(target)
+        .is_absolute()
+        .then(|| Path::new(target).parent())
+        .flatten()
+        .map(|p| HSTRING::from(p.as_os_str()));
     unsafe {
         ShellExecuteW(
             Some(hwnd),
             verb,
             &HSTRING::from(target),
             None,
-            None,
+            dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
             SW_SHOWNORMAL,
         )
         .0 as isize
@@ -243,7 +249,12 @@ fn execute(hwnd: HWND, target: &str, verb: PCWSTR) -> bool {
 }
 
 fn app_action(hwnd: HWND, id: &str, action: AppAction) -> bool {
-    let target = HSTRING::from(format!("shell:AppsFolder\\{id}"));
+    let is_file = Path::new(id).is_absolute();
+    let target = if is_file {
+        HSTRING::from(id)
+    } else {
+        HSTRING::from(format!("shell:AppsFolder\\{id}"))
+    };
     let item: Option<IShellItem> = unsafe { SHCreateItemFromParsingName(&target, None).ok() };
     let verbs: &[&[u8]] = match action {
         AppAction::RunAsAdmin => &[b"runas"],
@@ -261,7 +272,8 @@ fn app_action(hwnd: HWND, id: &str, action: AppAction) -> bool {
     }
     match action {
         AppAction::Uninstall => {
-            if let Some((family, _)) = id.split_once('!')
+            if !is_file
+                && let Some((family, _)) = id.split_once('!')
                 && family
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
@@ -272,7 +284,11 @@ fn app_action(hwnd: HWND, id: &str, action: AppAction) -> bool {
             open(hwnd, "ms-settings:appsfeatures")
         }
         AppAction::RunAsAdmin | AppAction::OpenLocation => {
-            let Some(path) = item.as_ref().and_then(app_path) else {
+            let Some(path) = (if is_file && Path::new(id).exists() {
+                Some(id.to_owned())
+            } else {
+                item.as_ref().and_then(app_path)
+            }) else {
                 return false;
             };
             if matches!(action, AppAction::RunAsAdmin) {
@@ -401,7 +417,7 @@ fn prepare(mut apps: Vec<App>) -> Vec<App> {
     }
     apps
 }
-fn scan() -> Result<Vec<App>> {
+fn scan(root: &Path) -> Result<Vec<App>> {
     let mut apps = scan_folder("shell:::{4234d49b-0245-4df3-b780-3893943456e1}", false)?;
     if let Ok(items) = scan_folder(crate::pages::CONTROL, true) {
         apps.extend(items);
@@ -415,7 +431,192 @@ fn scan() -> Result<Vec<App>> {
                 .filter(|task| names.insert(normalize(&task.name))),
         );
     }
+    let config = data::Config::load(root);
+    let mut seen_names: HashSet<String> = apps.iter().map(|app| normalize(&app.name)).collect();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    for (dir, depth, include_exe) in scan_roots(&config) {
+        scan_directory(
+            &dir,
+            depth,
+            include_exe,
+            &mut seen_names,
+            &mut seen_paths,
+            &mut apps,
+        );
+    }
     Ok(apps)
+}
+
+fn known_folder(id: &GUID) -> Option<PathBuf> {
+    unsafe {
+        let raw = SHGetKnownFolderPath(id, KNOWN_FOLDER_FLAG(0), None).ok()?;
+        let path = raw.to_string().ok().map(PathBuf::from);
+        CoTaskMemFree(Some(raw.0.cast()));
+        path
+    }
+}
+
+fn fixed_drives() -> Vec<PathBuf> {
+    const DRIVE_FIXED: u32 = 3;
+    unsafe {
+        let len = GetLogicalDriveStringsW(None);
+        if len == 0 {
+            return Vec::new();
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let written = GetLogicalDriveStringsW(Some(&mut buf));
+        if written == 0 {
+            return Vec::new();
+        }
+        buf[..written as usize]
+            .split(|&c| c == 0)
+            .filter(|slice| !slice.is_empty())
+            .filter_map(|slice| {
+                let mut z = slice.to_vec();
+                z.push(0);
+                if GetDriveTypeW(PCWSTR(z.as_ptr())) == DRIVE_FIXED {
+                    Some(PathBuf::from(String::from_utf16_lossy(slice)))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+}
+
+fn scan_roots(config: &data::Config) -> Vec<(PathBuf, usize, bool)> {
+    let mut roots = Vec::new();
+    // Shortcuts (.lnk / .url) + direct portable apps (.exe) on Desktop
+    for folder in [&FOLDERID_Desktop, &FOLDERID_PublicDesktop] {
+        if let Some(dir) = known_folder(folder) {
+            roots.push((dir, 2, true));
+        }
+    }
+    // Start Menu shortcuts (.lnk / .url) not already surfaced by AppsFolder
+    for folder in [&FOLDERID_StartMenu, &FOLDERID_CommonStartMenu] {
+        if let Some(dir) = known_folder(folder) {
+            roots.push((dir, 4, false));
+        }
+    }
+    // Portable apps in Downloads and LocalAppData\Programs
+    if let Some(dir) = known_folder(&FOLDERID_Downloads) {
+        roots.push((dir, 2, true));
+    }
+    if let Some(dir) = known_folder(&FOLDERID_LocalAppData) {
+        roots.push((dir.join("Programs"), 2, true));
+    }
+    // Common portable app folders under user profile and fixed drive roots
+    let portable_names = ["PortableApps", "Portable", "Apps", "Tools"];
+    if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+        for name in portable_names {
+            roots.push((profile.join(name), 3, true));
+        }
+    }
+    for drive in fixed_drives() {
+        for name in portable_names {
+            roots.push((drive.join(name), 3, true));
+        }
+    }
+    // User-configured folders from launcher.ini (portablePaths=...) or KOMET_PORTABLE_PATHS
+    for path in &config.portable_paths {
+        roots.push((path.clone(), 4, true));
+    }
+    roots
+}
+
+fn scan_directory(
+    dir: &Path,
+    depth: usize,
+    include_exe: bool,
+    seen_names: &mut HashSet<String>,
+    seen_paths: &mut HashSet<String>,
+    apps: &mut Vec<App>,
+) {
+    if depth == 0 || !dir.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if file_type.is_dir() {
+            if !skip_dir(file_name) {
+                scan_directory(&path, depth - 1, include_exe, seen_names, seen_paths, apps);
+            }
+            continue;
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        let is_shortcut = ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("url");
+        let is_exe = include_exe && ext.eq_ignore_ascii_case("exe");
+        if !is_shortcut && !is_exe {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if stem.is_empty() || (is_exe && is_noise_exe(stem)) {
+            continue;
+        }
+        let key = normalize(stem);
+        let full = path.to_string_lossy();
+        let path_key = full.to_ascii_lowercase();
+        if !seen_paths.insert(path_key) || !seen_names.insert(key) {
+            continue;
+        }
+        apps.push(App {
+            builtin: false,
+            id: full.into_owned(),
+            name: stem.to_owned(),
+            key: String::new(),
+        });
+    }
+}
+
+fn skip_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || name.eq_ignore_ascii_case("Windows")
+        || name.eq_ignore_ascii_case("Program Files")
+        || name.eq_ignore_ascii_case("Program Files (x86)")
+        || name.eq_ignore_ascii_case("node_modules")
+        || name.eq_ignore_ascii_case("target")
+        || name.eq_ignore_ascii_case("dist")
+        || name.eq_ignore_ascii_case("build")
+        || name.eq_ignore_ascii_case("out")
+        || name.eq_ignore_ascii_case("__pycache__")
+        || name.eq_ignore_ascii_case("temp")
+        || name.eq_ignore_ascii_case("tmp")
+        || name.eq_ignore_ascii_case("$Recycle.Bin")
+        || name.eq_ignore_ascii_case("System Volume Information")
+}
+
+fn is_noise_exe(stem: &str) -> bool {
+    let lower = stem.to_ascii_lowercase();
+    lower.starts_with("unins")
+        || lower.starts_with("setup")
+        || lower.starts_with("vcredist")
+        || lower.starts_with("vc_redist")
+        || lower.starts_with("dxsetup")
+        || lower.starts_with("crashpad")
+        || lower.starts_with("crashreporter")
+        || lower.starts_with("crash_reporter")
+        || lower.starts_with("elevate")
+        || lower.starts_with("redist")
+        || lower.ends_with("uninstall")
+        || lower.ends_with("uninstaller")
+        || lower.ends_with("updater")
+        || lower.ends_with("helper")
 }
 fn folder_items(folder_name: &str) -> Result<IEnumShellItems> {
     unsafe {
@@ -631,6 +832,35 @@ mod tests {
         unsafe {
             CoUninitialize();
         }
+        Ok(())
+    }
+    #[test]
+    fn scans_shortcuts_and_portable_apps_with_filtering() -> std::io::Result<()> {
+        let root = std::env::temp_dir().join(format!("Komet-scan-{}", std::process::id()));
+        let nested = root.join("Everything");
+        let ignored = root.join("node_modules");
+        fs::create_dir_all(&nested)?;
+        fs::create_dir_all(&ignored)?;
+        fs::write(root.join("My Shortcut.lnk"), b"")?;
+        fs::write(root.join("Docs.url"), b"")?;
+        fs::write(nested.join("Everything.exe"), b"")?;
+        fs::write(nested.join("unins000.exe"), b"")?;
+        fs::write(nested.join("crashpad_handler.exe"), b"")?;
+        fs::write(ignored.join("ignored.exe"), b"")?;
+
+        let mut seen_names = HashSet::new();
+        let mut seen_paths = HashSet::new();
+        let mut apps = Vec::new();
+        scan_directory(&root, 3, true, &mut seen_names, &mut seen_paths, &mut apps);
+        fs::remove_dir_all(&root)?;
+
+        let names: HashSet<_> = apps.iter().map(|a| a.name.as_str()).collect();
+        assert!(names.contains("My Shortcut"));
+        assert!(names.contains("Docs"));
+        assert!(names.contains("Everything"));
+        assert!(!names.contains("unins000"));
+        assert!(!names.contains("crashpad_handler"));
+        assert!(!names.contains("ignored"));
         Ok(())
     }
 }

@@ -249,7 +249,8 @@ pub fn append(apps: &mut Vec<App>, language: usize) {
 }
 
 pub fn target(id: &str) -> String {
-    if id == "ms-settings:"
+    if std::path::Path::new(id).is_absolute()
+        || id == "ms-settings:"
         || id
             .strip_prefix("ms-settings:")
             .is_some_and(|uri| SETTINGS.iter().any(|x| x.0 == uri))
@@ -261,5 +262,26 @@ pub fn target(id: &str) -> String {
         id.to_owned()
     } else {
         format!("shell:AppsFolder\\{id}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_absolute_paths_as_direct_targets() {
+        assert_eq!(
+            target(r"C:\Users\Test\Desktop\Tool.lnk"),
+            r"C:\Users\Test\Desktop\Tool.lnk"
+        );
+        assert_eq!(
+            target(r"D:\Portable\App\App.exe"),
+            r"D:\Portable\App\App.exe"
+        );
+        assert_eq!(
+            target("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+            r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+        );
     }
 }
