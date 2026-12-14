@@ -1,2 +1,12 @@
-/dist/
-/native/target/
+/.toolchain/
+/vendor/
+/build-test/
+/Komet/dist/
+/Komet/native/target/
+/PixelPerch/target/
+/PixelPerch/app/
+/PixelPerch/.tmp/
+/PixelPerch/.superpowers/
+/PixelPerch/dist/
+*.pfx
+__pycache__/
